@@ -1,0 +1,165 @@
+name: Compare MCF exports with and without the topology index change
+on:
+  push:
+    branches: ['verify/index-mcf-0b16fe7-a3017e4']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'star-explosion/gmso'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      PYTHONHASHSEED: '71'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - name: Verify the sources and both merge orders on an isolated runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=b89b83eb637328583583bae65d68ea295b3458b3
+          trial=0b16fe75f6924ec65da8f65311a128386e30a5e9
+          mcf=a3017e4e7587f7fc5cadf3a0465c1d39c4a6f4b1
+          git init -q
+          git fetch --no-tags https://github.com/star-explosion/gmso.git "$trial"
+          git fetch --no-tags https://github.com/mosdef-hub/gmso.git refs/pull/1025/head
+          test "$(git rev-parse FETCH_HEAD)" = "$mcf"
+          test "$(git rev-parse "$mcf^")" = "$base"
+          test "$(git rev-parse "$trial^")" = "$base"
+          git diff --check "$base" "$trial"
+          test "$(git diff --name-only "$base" "$mcf")" = "$(printf 'gmso/core/topology.py\ngmso/formats/mcf.py\ngmso/tests/test_mcf.py')"
+          test "$(git diff --name-only "$base" "$trial")" = "$(printf 'gmso/core/topology.py\ngmso/tests/test_topology.py')"
+          tree="$(git merge-tree --write-tree "$mcf" "$trial")"
+          test "$(git merge-tree --write-tree "$trial" "$mcf")" = "$tree"
+          test "$(git diff --name-only "$mcf" "$tree")" = "$(git diff --name-only "$base" "$trial")"
+          test "$(git diff --name-only "$trial" "$tree")" = "$(git diff --name-only "$base" "$mcf")"
+          python3 - "$base" "$trial" "$mcf" "$tree" <<'PY'
+          from subprocess import check_output
+          import sys
+          def changes(a,b):
+              patch=check_output(['git','diff',a,b,'--','gmso/core/topology.py','gmso/tests/test_topology.py'],text=True)
+              return [s for s in patch.splitlines() if s.startswith(('+','-'))]
+          a,b,c,d=sys.argv[1:]
+          assert changes(a,b)==changes(c,d)
+          print('PATCH same additions and deletions on both bases')
+          PY
+          commit="$(git -c user.name=star-explosion -c user.email=149987347+star-explosion@users.noreply.github.com commit-tree "$tree" -p "$mcf" -p "$trial" -m 'Runner only, compare merge orders')"
+          git worktree add --detach control "$mcf"
+          git worktree add --detach trial "$commit"
+          echo "PIN $base $trial $mcf"
+          echo "TREE both orders $tree"
+          test "$(git -C trial rev-parse HEAD^{tree})" = "$tree"
+          cmp control/gmso/formats/mcf.py trial/gmso/formats/mcf.py
+          cmp control/gmso/tests/test_mcf.py trial/gmso/tests/test_mcf.py
+          cmp control/environment-dev.yml trial/environment-dev.yml
+          sed -e 's/mbuild.git@main/mbuild.git@beac87bd89b2ae660ca51389c5f5fee42bb25647/' \
+              -e 's/foyer.git@main/foyer.git@60f19fef895ccecb61a8652fc28dd48ac63a8bec/' \
+              -e 's/forcefield-utilities.git@main/forcefield-utilities.git@5ffe0804cee3a0f2a1c00a6db3d40874b7bf14f1/' \
+              control/environment-dev.yml > pinned-dev.yml
+          test "$(grep -c 'git@' pinned-dev.yml)" = 3
+          if grep -E '@(develop|main)' pinned-dev.yml; then exit 1; fi
+      - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39
+        with:
+          micromamba-version: latest
+          cache-environment: false
+          environment-file: pinned-dev.yml
+          create-args: python=3.12
+          post-cleanup: all
+      - name: Prepare identical tests for the MCF branch and its merge
+        run: |
+          set -euo pipefail
+          python -V
+          python -m pip install --no-deps -e ./control
+          cat > test_index_export.py <<'PY'
+          from pathlib import Path
+          import os
+          import json
+          import re
+          import pytest
+          from gmso.core import topology
+          from gmso.formats import mcf
+          from gmso.tests.base_test import BaseTest
+          from gmso.tests.test_mcf import TestMCF as MCFHelpers
+
+          class TestExports(BaseTest):
+              @pytest.mark.parametrize('sample', ['water','ring','mixture'])
+              def test_export(self, sample, request, monkeypatch):
+                  root=Path(os.environ['CHECK_ROOT'])
+                  assert Path(topology.__file__).samefile(root/'gmso/core/topology.py')
+                  assert Path(mcf.__file__).samefile(root/'gmso/formats/mcf.py')
+                  fixture='typed_benzene_ua_system' if sample=='ring' else 'typed_tip3p_system'
+                  top=request.getfixturevalue(fixture)
+                  if sample=='mixture':
+                      guests=MCFHelpers._noble_gas_top([('Ar',4),('Ar',5),('Kr',6)])
+                      for site in guests.sites:
+                          top.add_site(site)
+                      top.set_scaling_factors([0,0,0.25],[0,0,0.75],molecule_id='Kr')
+                  original=topology.Topology.get_index
+                  calls=[]
+                  def track(self,member):
+                      result=original(self,member)
+                      calls.append((type(member).__name__,int(result)))
+                      return result
+                  monkeypatch.setattr(topology.Topology,'get_index',track)
+                  mcf.write_mcf(top, Path('sample.mcf'))
+                  paths=sorted(Path.cwd().glob('sample*.mcf'))
+                  assert calls and len(paths)==(3 if sample=='mixture' else 1)
+                  if sample=='mixture':
+                      assert MCFHelpers._species(paths[1])==['Ar']
+                      assert MCFHelpers._species(paths[2])==['Kr']
+                      assert MCFHelpers._scaling(paths[2])==(0.25,0.75)
+                  output=root.parent/(root.name+'-out')/sample
+                  output.mkdir(parents=True)
+                  for file in paths:
+                      raw=file.read_bytes()
+                      data,n=re.subn(rb'(?m)^(!File [^\n]+? written by gmso [^\n]*? at )\d{4}-\d\d-\d\d [\d:.+-]+$',rb'\1<TIME>',raw)
+                      assert n==1 and data.endswith(b'END\n')
+                      (output/file.name).write_bytes(data)
+                  (output/'indices.json').write_text(json.dumps(calls))
+                  print('EXPORT',root.name,sample,len(paths),'files',len(calls),'index returns')
+          PY
+          cp test_index_export.py control/
+          cp test_index_export.py trial/
+      - name: Test topology and MCF and record the control exports
+        run: |
+          set -euo pipefail
+          cd control
+          export CHECK_ROOT="$PWD" PYTHONPATH="$PWD"
+          python - <<'PY'
+          import os, gmso
+          from gmso.core import topology
+          from pathlib import Path
+          assert Path(topology.__file__).samefile('gmso/core/topology.py')
+          assert hasattr(topology, '_INDEX_COLLECTIONS')==False
+          print('SOURCE',topology.__file__)
+          PY
+          python -m pytest -q -ra --disable-warnings --tb=short gmso/tests/test_topology.py gmso/tests/test_mcf.py
+          python -m pytest -qs --disable-warnings --tb=short test_index_export.py
+          git diff --exit-code -- gmso
+      - name: Test topology and MCF and record the trial exports
+        run: |
+          set -euo pipefail
+          cd trial
+          export CHECK_ROOT="$PWD" PYTHONPATH="$PWD"
+          python - <<'PY'
+          import os, gmso
+          from gmso.core import topology
+          from pathlib import Path
+          assert Path(topology.__file__).samefile('gmso/core/topology.py')
+          assert hasattr(topology, '_INDEX_COLLECTIONS')==True
+          print('SOURCE',topology.__file__)
+          PY
+          python -m pytest -q -ra --disable-warnings --tb=short gmso/tests/test_topology.py gmso/tests/test_mcf.py
+          python -m pytest -qs --disable-warnings --tb=short test_index_export.py
+          git diff --exit-code -- gmso
+      - name: Compare all five MCF files and each ordered index trace
+        run: |
+          set -euo pipefail
+          test "$(find control-out -name '*.mcf' | wc -l)" = 5
+          test "$(find control-out -name 'indices.json' | wc -l)" = 3
+          diff -qr control-out trial-out
+          echo 'PASS 5 MCF files (timestamp only removed) and 3 complete ordered traces'
