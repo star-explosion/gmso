@@ -39,6 +39,20 @@ logger = logging.getLogger(__name__)
 
 scaling_interaction_idxes = {"12": 0, "13": 1, "14": 2}
 
+_INDEX_COLLECTIONS = {
+    Atom: "_sites",
+    Bond: "_bonds",
+    Angle: "_angles",
+    Dihedral: "_dihedrals",
+    Improper: "_impropers",
+    AtomType: "atom_types",
+    BondType: "bond_types",
+    AngleType: "angle_types",
+    DihedralType: "dihedral_types",
+    ImproperType: "improper_types",
+    PairPotentialType: "pairpotential_types",
+}
+
 
 class Topology:
     """A topology.
@@ -1227,28 +1241,12 @@ class Topology:
         int
             The index of the member in the topology's collection objects
         """
-        refs = {
-            Atom: self._sites,
-            Bond: self._bonds,
-            Angle: self._angles,
-            Dihedral: self._dihedrals,
-            Improper: self._impropers,
-            AtomType: self.atom_types,
-            BondType: self.bond_types,
-            AngleType: self.angle_types,
-            DihedralType: self.dihedral_types,
-            ImproperType: self.improper_types,
-            PairPotentialType: self.pairpotential_types,
-        }
-
         member_type = type(member)
-
-        if member_type not in refs:
+        collection = _INDEX_COLLECTIONS.get(member_type)
+        if collection is None:
             raise TypeError(f"Cannot index member of type {member_type.__name__}")
 
-        index = refs[member_type].index(member)
-
-        return index
+        return getattr(self, collection).index(member)
 
     def write_forcefield(self, filename, overwrite=False):
         """Save an xml file for all parameters found in the topology.

@@ -437,11 +437,14 @@ class TestTopology(BaseTest):
 
         assert top.n_impropers == 1
         assert len(top.improper_types) == 1
+        assert top.get_index(atype) == 0
         assert len(top.improper_type_expressions) == 1
         assert len(top.atom_type_expressions) == 2
 
     def test_pairpotential_pairpotentialtype_update(self, pairpotentialtype_top):
         assert len(pairpotentialtype_top.pairpotential_types) == 1
+        pair_type = pairpotentialtype_top.pairpotential_types[0]
+        assert pairpotentialtype_top.get_index(pair_type) == 0
 
         pairpotentialtype_top.remove_pairpotentialtype(["a1", "a2"])
         assert len(pairpotentialtype_top.pairpotential_types) == 0
