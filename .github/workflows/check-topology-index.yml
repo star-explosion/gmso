@@ -1,0 +1,183 @@
+name: Check Topology.get_index and two molecular topology operations
+on:
+  push:
+    branches: ['verify/topology-index-b89b83e']
+permissions:
+  contents: read
+jobs:
+  topology:
+    if: github.repository == 'star-explosion/gmso'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0b16fe75f6924ec65da8f65311a128386e30a5e9
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify parent and candidate and pin the three git dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 0b16fe75f6924ec65da8f65311a128386e30a5e9
+          test "$(git rev-parse HEAD^)" = b89b83eb637328583583bae65d68ea295b3458b3
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'gmso/core/topology.py\ngmso/tests/test_topology.py')"
+          git worktree add --detach ../parent HEAD^
+          git diff --stat HEAD^ HEAD
+          sed -e 's/mbuild.git@main/mbuild.git@beac87bd89b2ae660ca51389c5f5fee42bb25647/' \
+              -e 's/foyer.git@main/foyer.git@60f19fef895ccecb61a8652fc28dd48ac63a8bec/' \
+              -e 's/forcefield-utilities.git@main/forcefield-utilities.git@5ffe0804cee3a0f2a1c00a6db3d40874b7bf14f1/' \
+              environment-dev.yml > pinned-dev.yml
+          test "$(grep -c 'git@' pinned-dev.yml)" = 3
+          ! grep -F '@main' pinned-dev.yml
+      - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39
+        with:
+          micromamba-version: latest
+          cache-environment: false
+          environment-file: pinned-dev.yml
+          create-args: python=3.12
+          post-cleanup: all
+      - name: Install and run topology tests on both revisions
+        run: |
+          python -m pip install -e . --no-deps
+          python -V
+          lscpu | grep -E 'Architecture|Model name'
+          (cd ../parent && python -c "import gmso;print(gmso.__file__)" && python -m pytest -q --disable-warnings gmso/tests/test_topology.py)
+          python -c "import gmso;print(gmso.__file__)"
+          python -m pytest -q --disable-warnings gmso/tests/test_topology.py
+      - name: Verify live indices and compare pair generation and JSON exports
+        env:
+          PYTHONHASHSEED: '71'
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+        run: |
+          python -u - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          from statistics import median
+          import ast, gc, importlib.metadata, json, logging, sys, time
+          import gmso
+          from gmso import Atom, Topology
+          from gmso.core.views import TopologyPotentialView
+          from gmso.formats.itp import read_itp
+          from gmso.formats.json import write_json
+          from gmso.tests.utils import get_path
+          from gmso.utils.connectivity import generate_pairs_lists
+          from gmso.utils.io import get_fn
+
+          print('ENV',sys.version,[(name,importlib.metadata.version(name))for name in ('gmso','numpy','unyt','networkx','pydantic','boltons')])
+          assert Path(gmso.__file__).resolve().parent==Path('gmso').resolve()
+          # Run both source versions on the same instances. JSON refers to potential types by id().
+          original=Path('../parent/gmso/core/topology.py')
+          node=next(n for n in ast.parse(original.read_text()).body if isinstance(n,ast.ClassDef) and n.name=='Topology')
+          fn=next(n for n in node.body if isinstance(n,ast.FunctionDef)and n.name=='get_index')
+          scope=vars(sys.modules[Topology.__module__]).copy()
+          exec(compile(ast.Module(body=[fn],type_ignores=[]),str(original),'exec'),scope)
+          old,new=scope['get_index'],Topology.get_index
+          print('METHODS',old.__code__.co_filename,new.__code__.co_filename)
+          assert old.__code__.co_filename!=new.__code__.co_filename
+          logging.disable(logging.WARNING)
+          class Special(Atom):
+              pass
+          def outcome(func,top,m):
+              try:
+                  return ('ok',func(top,m))
+              except (TypeError,ValueError) as exc:
+                  return (type(exc).__name__,str(exc))
+          small=Topology()
+          a,b=Atom(name='a'),Atom(name='b')
+          small.add_site(a)
+          small.add_site(b)
+          for method in old,new:
+              assert method(small,b)==1
+              assert outcome(method,small,Special())==('TypeError','Cannot index member of type Special')
+          small.remove_site(a)
+          assert old(small,b)==new(small,b)==0
+          assert outcome(old,small,a)==outcome(new,small,a) and outcome(old,small,a)[0]=='ValueError'
+          small.add_site(a)
+          assert old(small,a)==new(small,a)==1
+          print('MATCH deletion, insertion, absent site and unsupported subtype')
+          def lookup(top):
+              return [top.get_index(site)for site in top.sites]
+          def pairs(top):
+              return generate_pairs_lists(top)
+          def export(top):
+              write_json(top,'index-out.json')
+          def result(name,x):
+              if name=='json':return Path('index-out.json').read_bytes()
+              if name=='pairs':return {k:[[id(a),id(b)]for a,b in entries]for k,entries in x.items()}
+              return x
+          for filename in ('LIQ.itp','PNB.itp','benzene.mol2'):
+              top=read_itp(get_path(filename)) if filename.endswith('.itp') else Topology.load(get_fn(filename))
+              if filename.endswith('.mol2'):top.identify_connections()
+              print('INPUT',filename,top.n_sites,top.n_bonds,top.n_angles,top.n_dihedrals,top.n_impropers)
+              if filename=='PNB.itp':assert top.n_sites==1416 and top.n_bonds==1445
+              for attr in ('sites','bonds','angles','dihedrals','impropers','atom_types','bond_types','angle_types','dihedral_types','improper_types','pairpotential_types'):
+                  members=list(getattr(top,attr))
+                  for i,m in enumerate(members):
+                      if 'type' not in attr or i in (0,len(members)//2,len(members)-1):
+                          assert old(top,m)==new(top,m)==i,(attr,i)
+                  print('INDICES',attr,len(members))
+              for label,func in [('sites',lookup),('pairs',pairs),('json',export)]:
+                  expect=None
+                  for method in [old,new]:
+                      Topology.get_index=method
+                      counts=Counter()
+                      def profile(frame,event,arg):
+                          if event=='call':
+                              if frame.f_code is method.__code__:counts['lookups']+=1
+                              if frame.f_code is TopologyPotentialView.__init__.__code__:counts['views']+=1
+                      sys.setprofile(profile)
+                      out=func(top)
+                      sys.setprofile(None)
+                      check=result(label,out)
+                      if method is old:
+                          expect=check
+                          before=counts
+                      else:
+                          assert expect==check
+                          assert counts['lookups']==before['lookups']>0
+                          assert before['views']-counts['views']==5*counts['lookups'],(before,counts)
+                          print('CALLS',filename,label,dict(before),dict(counts),'output',len(check)if label!='pairs'else {k:len(v)for k,v in check.items()})
+                      if label=='sites':assert check==list(range(top.n_sites))
+                      if label=='json':
+                          parsed=json.loads(check)
+                          assert len(parsed['atoms'])==top.n_sites
+                          for field in ('bonds','angles','dihedrals','impropers'):
+                              expected=[[top.sites.index(atom)for atom in c.connection_members]for c in getattr(top,field)]
+                              assert [x['connection_members']for x in parsed[field]]==expected
+                  del out,check
+                  vals=[[],[]]
+                  repeats=(100 if top.n_sites<50 else 4)if label=='sites' else (6 if label=='pairs'and top.n_sites<50 else 1)
+                  for repeat in range(-2,12):
+                      for i in ([0,1]if repeat%2==0 else [1,0]):
+                          Topology.get_index=(old,new)[i]
+                          gc.collect()
+                          st=time.perf_counter_ns()
+                          for _ in range(repeats):out=func(top)
+                          elapsed=(time.perf_counter_ns()-st)/repeats/1e6
+                          assert result(label,out)==expect
+                          del out
+                          if repeat>=0:vals[i].append(elapsed)
+                  diffs=[100*(1-b/a)for a,b in zip(*vals)]
+                  print('RAW',filename,label,repeats,json.dumps(vals))
+                  print('RESULT',filename,label,[round(median(v),5)for v in vals],round(median(diffs),3),sum(d>0 for d in diffs))
+                  Topology.get_index=new
+          print('MATCH all cases, indices, pair identities and order, JSON bytes and member indices')
+          PY
+      - name: Run the complete GMSO package suite on the candidate
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pytest --pyargs gmso -q --disable-warnings -ra
+          git diff --exit-code HEAD -- gmso/core/topology.py gmso/tests/test_topology.py
+      - name: Check the two changed files with the repository Ruff version
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pip install --no-deps ruff==0.17.8
+          ruff check --line-length=80 gmso/core/topology.py gmso/tests/test_topology.py
+          ruff format --check gmso/core/topology.py gmso/tests/test_topology.py
