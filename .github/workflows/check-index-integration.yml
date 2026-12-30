@@ -1,0 +1,238 @@
+name: Test topology lookups across the draft array storage transition
+on:
+  push:
+    branches: ['verify/index-proxy-integration-0b16fe7']
+permissions:
+  contents: read
+jobs:
+  proxy:
+    if: github.repository == 'star-explosion/gmso'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - name: Join the pinned branches and verify that only the two candidate files differ
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          main,candidate,dev,draft=('b89b83eb637328583583bae65d68ea295b3458b3', '0b16fe75f6924ec65da8f65311a128386e30a5e9', 'f66f9a7fece33dd248c6687571f686d7d9b7aa80', '60cc05834bc89577c9b55149d61205a2805294be')
+
+          import ast, difflib, subprocess, os
+          from pathlib import Path
+          def git(*args):
+              return subprocess.check_output(['git',*args],text=True).strip()
+          def content(rev,path):
+              return subprocess.check_output(['git','show',rev+':'+path],text=True)
+          def commit(tree,p1,p2):
+              return git('-c','user.name=star-explosion','-c','user.email=149987347+star-explosion@users.noreply.github.com','commit-tree',tree,'-p',p1,'-p',p2,'-m','Test-only merge on a disposable runner')
+          def added(a,b):
+              return [line[1:] for line in difflib.unified_diff(a.splitlines(),b.splitlines()) if line.startswith('+') and not line.startswith('+++')]
+          def lookup(s):
+              node=next(e for e in ast.parse(s).body if isinstance(e,ast.ClassDef) and e.name=='Topology')
+              fun=next(e for e in node.body if isinstance(e,ast.FunctionDef) and e.name=='get_index')
+              return [ast.dump(e) for e in fun.body[1:]]
+          git('init','-q')
+          git('fetch','--no-tags','https://github.com/star-explosion/gmso.git',candidate)
+          git('fetch','--no-tags','https://github.com/mosdef-hub/gmso.git',dev,draft)
+          assert git('rev-parse',candidate+'^')==main and git('merge-base',dev,draft)=='fc49957aaa0486a9458b5de097c80535eeb0c8c8'
+          src,test='gmso/core/topology.py','gmso/tests/test_topology.py'
+          assert git('diff','--name-only',main,candidate).splitlines()==[src,test]
+          assert git('diff','--name-only',dev+'...'+draft).splitlines()==sorted(['gmso/core/_array_topology/__init__.py', 'gmso/core/_array_topology/connections.py', 'gmso/core/_array_topology/hoomd.py', 'gmso/core/_array_topology/proxies.py', 'gmso/core/_array_topology/store.py', 'gmso/core/topology.py', 'gmso/core/views.py', 'gmso/external/convert_hoomd.py', 'gmso/external/convert_mbuild.py', 'gmso/tests/test_connectivity.py', 'gmso/tests/test_convert_mbuild.py', 'gmso/tests/test_hoomd.py', 'gmso/tests/test_soa_topology.py', 'gmso/tests/test_utils.py', 'gmso/utils/connectivity.py', 'gmso/utils/sorting.py'])
+          for rev in (main,candidate,dev,draft):
+              print('PIN',git('rev-parse',rev))
+          proposed=commit(git('merge-tree','--write-tree',dev,draft),dev,draft)
+          control=git('merge-tree','--write-tree',main,proposed)
+          testmerge=subprocess.run(['git','merge-tree','--write-tree','--name-only',candidate,proposed],stdout=subprocess.PIPE,text=True)
+          conflict=testmerge.stdout.splitlines()
+          print('MERGE',testmerge.returncode,conflict[:3])
+          assert testmerge.returncode==1 and conflict[1:3]==[src,'']
+          unresolved=conflict[0]
+          assert git('diff','--name-only',control,unresolved).splitlines()==[src,test]
+          assert added(content(control,test),content(unresolved,test))==added(content(main,test),content(candidate,test))
+          orig=content(main,src)
+          fast=content(candidate,src)
+          older=content(control,src)
+          mixed=content(unresolved,src)
+          assert mixed.count('<<<<<<<')==1 and '<<<<<<<' in mixed[mixed.index('    def get_index('):mixed.index('    def write_forcefield(')]
+          start='        refs = {'
+          after='    def write_forcefield('
+          get=lambda s: s[s.index('    def get_index('):s.index(after)]
+          proxy=get(older)[:get(older).index(start)]
+          new=get(fast)
+          repaired=mixed[:mixed.index('    def get_index(')]+proxy+new[new.index('        member_type = type(member)'):]+mixed[mixed.index(after):]
+          assert '<<<<<<<' not in repaired and lookup(older)[:2]==lookup(content(draft,src))[:2]
+          assert 'SiteProxy' in lookup(older)[0] and 'ConnectionProxy' in lookup(older)[1]
+          assert lookup(older)[2:]==lookup(orig) and lookup(repaired)==lookup(older)[:2]+lookup(fast)
+          assert added(older,repaired)==added(orig,fast) and added(repaired,older)==added(fast,orig)
+          assert content(control,'environment-dev.yml')==content(dev,'environment-dev.yml')
+          git('read-tree',unresolved)
+          blob=subprocess.check_output(['git','hash-object','-w','--stdin'],input=repaired,text=True).strip()
+          git('update-index','--add','--cacheinfo','100644,'+blob+','+src)
+          result=git('write-tree')
+          assert git('diff','--name-only',control,result).splitlines()==[src,test]
+          assert content(result,src)==repaired
+          print('VERIFIED only candidate changes and proxy checks intact',control,result)
+          for label,tree,ref in [('control',control,main),('trial',result,candidate)]:
+              rev=commit(tree,ref,proposed)
+              git('worktree','add','--detach',label,rev)
+              assert git('-C',label,'rev-parse','HEAD^{tree}')==tree
+              print('CHECKOUT',label,tree)
+          PY
+          sed -e 's/mbuild.git@develop/mbuild.git@30803974fd1ad964f448680c118e8f4ea54522fa/' \
+              -e 's/foyer.git@main/foyer.git@60f19fef895ccecb61a8652fc28dd48ac63a8bec/' \
+              -e 's/forcefield-utilities.git@main/forcefield-utilities.git@5ffe0804cee3a0f2a1c00a6db3d40874b7bf14f1/' \
+              control/environment-dev.yml > pinned-dev.yml
+          test "$(grep -c 'git@' pinned-dev.yml)" = 3
+          if grep -E '@(develop|main)' pinned-dev.yml; then exit 1; fi
+      - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39
+        with:
+          micromamba-version: latest
+          cache-environment: false
+          environment-file: pinned-dev.yml
+          create-args: python=3.12
+          post-cleanup: all
+      - name: Prepare the same environment for the control and trial
+        id: installed
+        run: |
+          set -euo pipefail
+          python -m pip install --no-deps -e ./control
+          python -V
+          grep -m1 'model name' /proc/cpuinfo
+          grep 'MemTotal' /proc/meminfo
+          cat > probe.py <<'PY'
+          import json,sys,importlib.metadata,os
+          from pathlib import Path
+          import gmso,numpy as np,unyt as u
+          from gmso import Topology,Atom,Bond
+          from gmso.core._array_topology.proxies import SiteProxy,ConnectionProxy
+          module=Path(gmso.__file__).resolve().parent
+          assert module==Path('gmso').resolve() and Path(Topology.get_index.__code__.co_filename).resolve()==module/'core/topology.py'
+          print('ENV',module,sys.version.split()[0],[(n,importlib.metadata.version(n)) for n in ('numpy','mbuild','pydantic','gmso','unyt')])
+          def build(n,edges):
+              top=Topology.from_arrays(positions=np.arange(n*3,dtype=np.float64).reshape(n,3)/10,
+                  bond_members=np.array(edges,dtype=np.int32),names=['_A','_B']*(n//2)+['_A']*(n%2),
+                  masses=np.ones(n,dtype=np.float32),charges=np.zeros(n,dtype=np.float32),box=gmso.Box([5.,5.,5.]))
+              top.identify_connections()
+              return top
+          result=[]
+          counts=dict(proxy=0,ordinary=0,rejected=0)
+          def snapshot(label,top,flat):
+              assert (top._soa is not None)==flat
+              row=[]
+              for kind in ('sites','bonds','angles','dihedrals','impropers'):
+                  items=getattr(top,kind)
+                  indices=[]
+                  for i,m in enumerate(items):
+                      assert isinstance(m,SiteProxy if kind=='sites' else ConnectionProxy)==flat
+                      assert top.get_index(m)==i
+                      if kind=='sites':
+                          indices.append((i,m.name))
+                      else:
+                          indices.append((i,[int(top.get_index(x)) for x in m.connection_members]))
+                      counts['proxy' if flat else 'ordinary']+=1
+                  row.append((kind,indices))
+              result.append((label,row))
+          def rejected(top,items):
+              for obj in items:
+                  try:
+                      top.get_index(obj)
+                  except ValueError as e:
+                      counts['rejected']+=1
+                      result.append((type(obj).__name__,str(e)))
+                  else:
+                      raise AssertionError('accepted a stale or foreign proxy')
+          for shape,n,edges in [('path',7,[(i,i+1)for i in range(6)]),
+                                ('ring',6,[(i,(i+1)%6)for i in range(6)]),
+                                ('fork',7,[(0,1),(1,2),(1,3),(3,4),(3,5),(5,6)])]:
+              for mode in ('add','remove-site','remove-bond'):
+                  top=build(n,edges)
+                  other=build(n,edges)
+                  old=[top.sites[1],top.bonds[1],top.angles[0],top.dihedrals[0]]
+                  if top.n_impropers:
+                      old.append(top.impropers[0])
+                  snapshot('start',top,True)
+                  rejected(other,old)
+                  old[0].position=np.array([0.2,0.3,0.4])*u.nm
+                  assert np.allclose(top.positions[1].to_value('nm'),[0.2,0.3,0.4])
+                  snapshot('edited',top,True)
+                  extra=Atom(name='_X',position=[1.,2.,3.]*u.nm,mass=1.*u.amu,charge=0.*u.elementary_charge)
+                  if mode=='remove-site':
+                      top.remove_site(old[0])
+                      assert top.n_sites==n-1
+                  elif mode=='remove-bond':
+                      top.remove_connection(old[1])
+                      assert top.n_bonds==len(edges)-1
+                  else:
+                      top.add_site(extra)
+                      assert top.n_sites==n+1
+                  assert top._soa is None
+                  rejected(top,old)
+                  snapshot(mode,top,False)
+                  if mode!='add':top.add_site(extra)
+                  assert top.get_index(extra)==top.n_sites-1
+                  link=Bond(connection_members=(top.sites[0],extra))
+                  top.add_connection(link)
+                  assert top.get_index(link)==top.n_bonds-1
+                  snapshot('new bond',top,False)
+                  top.remove_connection(link)
+                  top.remove_site(extra)
+                  snapshot('removed',top,False)
+                  print('EDIT',shape,mode,top.n_sites,top.n_bonds)
+          assert len(result)>90
+          print('INDEX',counts,'snapshots',45,'records',len(result))
+          Path('../'+Path.cwd().name+'-indices.json').write_text(json.dumps(result,sort_keys=True))
+          PY
+
+      - name: Check live indices and stale or foreign proxies in control
+        if: always() && steps.installed.outcome == 'success'
+        env:
+          PYTHONHASHSEED: '71'
+        run: |
+          set -euo pipefail
+          cd control
+          python -u - < ../probe.py
+
+      - name: Check live indices and stale or foreign proxies in trial
+        if: always() && steps.installed.outcome == 'success'
+        env:
+          PYTHONHASHSEED: '71'
+        run: |
+          set -euo pipefail
+          cd trial
+          python -u - < ../probe.py
+
+      - name: Check index, membership, order and exception parity
+        if: always() && steps.installed.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cmp control-indices.json trial-indices.json
+          echo "MATCH 45 topology states, member order, indices and rejected proxy messages"
+
+      - name: Run topology, array storage, conversion, connectivity and writer tests on control
+        if: always() && steps.installed.outcome == 'success'
+        env:
+          PYTHONHASHSEED: '71'
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          cd control
+          python -c "from pathlib import Path; import gmso; print(gmso.__file__); assert Path(gmso.__file__).resolve().parent == Path('gmso').resolve()"
+          python -m pytest -q -ra --disable-warnings --tb=short --durations=5 gmso/tests/test_{topology,soa_topology,connectivity,hoomd,utils,convert_mbuild,top}.py
+          git diff --exit-code HEAD -- gmso/core gmso/utils gmso/external
+
+      - name: Run topology, array storage, conversion, connectivity and writer tests on trial
+        if: always() && steps.installed.outcome == 'success'
+        env:
+          PYTHONHASHSEED: '71'
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          cd trial
+          python -c "from pathlib import Path; import gmso; print(gmso.__file__); assert Path(gmso.__file__).resolve().parent == Path('gmso').resolve()"
+          python -m pytest -q -ra --disable-warnings --tb=short --durations=5 gmso/tests/test_{topology,soa_topology,connectivity,hoomd,utils,convert_mbuild,top}.py
+          git diff --exit-code HEAD -- gmso/core gmso/utils gmso/external
